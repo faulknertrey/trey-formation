@@ -14,7 +14,7 @@ The owner is an executive, not a developer. Report outcomes and decisions in pla
 - After every change: build, fix all errors and warnings, relaunch, and confirm the menu bar icon appears.
 - Accessibility: each rebuild changes the ad-hoc signature, and macOS may silently keep a stale grant. If snapping
   stops working after a rebuild, tell the owner to remove Formation from Privacy & Security > Accessibility and add it again.
-- v1 (current code) is a working text-menu version. Keep its window-moving, workspace and settings logic; replace the UI.
+- v1 (current code) compiled cleanly on the Mac mini on 2026-12-13 and is a working text-menu version. Keep its window-moving, workspace and settings logic; replace the UI.
 
 ## v2 scope
 
@@ -71,11 +71,12 @@ Goal: the owner never compiles on his Macs again. GitHub builds; each Mac update
   that matches it.
 - GitHub Actions workflow (macos runner) on tag push: build the universal app with build.sh (add a `--ci` flag that
   skips installing/launching), sign it, zip it, and publish a GitHub Release with `Formation.zip` attached.
-- Stable signing so Accessibility permission survives updates: walk the owner through creating a self-signed
-  code-signing certificate once on the Mac mini (Keychain Access › Certificate Assistant, type Code Signing),
-  export it as .p12, and store it plus its password as repo secrets. The workflow imports it into a temporary
-  keychain and signs with it. Local builds should use the same certificate when it's in the login keychain,
-  and fall back to ad-hoc signing otherwise. Explain each step plainly; the owner does the Keychain clicks himself.
+- Stable signing so Accessibility permission survives updates: `make-signing-cert.sh` already creates a
+  self-signed "Formation Signing" certificate on a Mac, and build.sh signs with it. For releases, ONE certificate
+  must sign every build: export the Mac mini's "Formation Signing" identity as .p12 and store it plus its password
+  as repo secrets (walk the owner through this; he does any Keychain/GitHub clicks himself). The workflow imports
+  it into a temporary keychain and signs with it. Don't run make-signing-cert.sh on other Macs once releases
+  exist; they just install releases.
 - In-app updater: check `https://api.github.com/repos/faulknertrey/trey-formation/releases/latest` at launch and
   once a day, plus a "Check for updates" menu item. If newer: download the zip to a temp folder, verify the
   new app's code signature matches the running app's certificate, replace /Applications/Formation.app,
