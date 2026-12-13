@@ -1,16 +1,25 @@
 # Formation — menu bar window manager
 
-## Install on this Mac (one time)
+## Install
+
+Any Mac: follow [INSTALL.md](INSTALL.md) (download the latest release; it updates itself after that).
+
+## Build on the Mac mini (development only)
 1. Open Terminal in this folder and run:  `./build.sh`
    (If Apple's Command Line Tools aren't installed, the script starts that installer; run it again after.)
    The first build creates a self-signed "Formation Signing" certificate in your login keychain;
    macOS may ask for your password to trust it, and ask to let codesign use the key (click Always Allow).
 2. Allow Formation in System Settings > Privacy & Security > Accessibility.
 
-## Other Macs
-Copy `build/Formation.zip` and `install-on-this-mac.command` to the other Mac, double-click the .command
-(first time: right-click > Open, or allow it under Privacy & Security), then grant Accessibility.
-Or copy this whole folder over and run build.sh there (it creates the signing certificate on that Mac too).
+## Releases and updates
+- GitHub Actions builds every pull request (test build, attached to the run) and publishes a Release for
+  each tag `vX.Y.Z`. The tag must equal `CFBundleShortVersionString` in Info.plist.
+- To release: bump the version in Info.plist, merge to main, push tag `vX.Y.Z`.
+- Releases are signed with the Mac mini's "Formation Signing" certificate, stored as repo secrets
+  `FORMATION_P12_BASE64` and `FORMATION_P12_PASSWORD`. One certificate signs every build, so the
+  Accessibility grant survives updates. Don't create new certificates on other Macs.
+- The app checks `releases/latest` at launch and daily, verifies the download carries the same signature
+  as the running app, replaces itself in place and relaunches. The repo must be public for this to work.
 
 ## Use
 Click a window, then click the menu bar icon and pick a zone. Every column has Top / Bottom variants.
