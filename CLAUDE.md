@@ -64,6 +64,26 @@ Hover highlights the section under the pointer.
   (center in Focus presets), the rest fill remaining sections left to right. Extra windows are left alone.
 - Undo must cover a fill.
 
+### 8. Releases and auto-update (do this first, before the UI work)
+Goal: the owner never compiles on his Macs again. GitHub builds; each Mac updates itself.
+- Repo: github.com/faulknertrey/trey-formation (public, so updates download without a login).
+- Version: CFBundleShortVersionString in Info.plist is the single source of truth. Release by pushing a tag `vX.Y.Z`
+  that matches it.
+- GitHub Actions workflow (macos runner) on tag push: build the universal app with build.sh (add a `--ci` flag that
+  skips installing/launching), sign it, zip it, and publish a GitHub Release with `Formation.zip` attached.
+- Stable signing so Accessibility permission survives updates: walk the owner through creating a self-signed
+  code-signing certificate once on the Mac mini (Keychain Access › Certificate Assistant, type Code Signing),
+  export it as .p12, and store it plus its password as repo secrets. The workflow imports it into a temporary
+  keychain and signs with it. Local builds should use the same certificate when it's in the login keychain,
+  and fall back to ad-hoc signing otherwise. Explain each step plainly; the owner does the Keychain clicks himself.
+- In-app updater: check `https://api.github.com/repos/faulknertrey/trey-formation/releases/latest` at launch and
+  once a day, plus a "Check for updates" menu item. If newer: download the zip to a temp folder, verify the
+  new app's code signature matches the running app's certificate, replace /Applications/Formation.app,
+  remove the quarantine attribute, relaunch. Show a brief notice ("Updated to 1.2"), no prompts unless it fails.
+- Owner's other Macs: one-time install from the latest Release (download zip, move to Applications, first launch via
+  System Settings › Privacy & Security › Open Anyway, grant Accessibility). After that, updates are automatic.
+- Write a short INSTALL.md with exactly those steps.
+
 ## Keep from v1
 - Gap setting (none / 6 / 12 / 20 pt), Launch at Login (SMAppService), Accessibility prompt and settings link.
 - AXEnhancedUserInterface workaround, size→position→size frame setting, multi-display (zones apply to the screen
