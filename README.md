@@ -14,7 +14,8 @@ Any Mac: follow [INSTALL.md](INSTALL.md) (download the latest release; it update
 ## Releases and updates
 - GitHub Actions builds every pull request (test build, attached to the run) and publishes a Release for
   each tag `vX.Y.Z`. The tag must equal `CFBundleShortVersionString` in Info.plist.
-- To release: bump the version in Info.plist, merge to main, push tag `vX.Y.Z`.
+- To release: bump the version in Info.plist, merge to main, then either push tag `vX.Y.Z` or run the
+  "Build and release" workflow on main with "release" ticked (it creates the tag).
 - Releases are signed with the Mac mini's "Formation Signing" certificate, stored as repo secrets
   `FORMATION_P12_BASE64` and `FORMATION_P12_PASSWORD`. One certificate signs every build, so the
   Accessibility grant survives updates. Don't create new certificates on other Macs.
