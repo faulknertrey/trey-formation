@@ -247,6 +247,248 @@ func zoneIcon(_ r: CGRect) -> NSImage {
     return img
 }
 
+// MARK: - Updates (GitHub Releases)
+// Checks the latest GitHub Release at launch, then daily. A newer release is downloaded, verified
+// against this app's own code signature (same certificate), swapped in place and relaunched.
+
+enum AppVersion {
+    static var current: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+    }
+
+    static func parts(_ s: String) -> [Int] {
+        s.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+            .split(separator: ".")
+            .map { Int($0.prefix { $0.isNumber }) ?? 0 }
+    }
+
+    static func isNewer(_ a: String, than b: String) -> Bool {
+        let x = parts(a), y = parts(b)
+        for i in 0..<max(x.count, y.count) {
+            let l = i < x.count ? x[i] : 0
+            let r = i < y.count ? y[i] : 0
+            if l != r { return l > r }
+        }
+        return false
+    }
+}
+
+struct UpdateError: LocalizedError {
+    let errorDescription: String?
+    /// Network trouble is retried quietly; anything else is worth telling the owner about.
+    let isNetwork: Bool
+    init(_ message: String, network: Bool = false) {
+        errorDescription = message
+        isNetwork = network
+    }
+}
+
+@MainActor
+final class Updater {
+    static let latestReleaseURL = URL(string: "https://api.github.com/repos/faulknertrey/trey-formation/releases/latest")!
+    static let assetName = "Formation.zip"
+
+    var notice: (String) -> Void = { _ in }              // brief, non-modal
+    var alert: (String, String) -> Void = { _, _ in }    // modal, for failures and manual checks
+
+    private var timer: Timer?
+    private var busy = false
+    private let defaults = UserDefaults.standard
+
+    func start() {
+        if let v = defaults.string(forKey: "updatedTo") {
+            defaults.removeObject(forKey: "updatedTo")
+            if v == AppVersion.current { notice("Updated to \(v)") }
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            self?.checkIfDue()
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkIfDue() }
+        }
+    }
+
+    /// Automatic check: at most once a day; retried hourly after network failures.
+    func checkIfDue() {
+        if let last = defaults.object(forKey: "lastUpdateCheck") as? Date,
+           Date().timeIntervalSince(last) < 23 * 3600 { return }
+        check(userInitiated: false)
+    }
+
+    func check(userInitiated: Bool) {
+        guard !busy else {
+            if userInitiated { alert("Already checking for updates", "Try again in a moment.") }
+            return
+        }
+        busy = true
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                let installing = try await checkAndInstall()
+                defaults.set(Date(), forKey: "lastUpdateCheck")
+                if !installing && userInitiated {
+                    alert("Formation is up to date", "You have version \(AppVersion.current).")
+                }
+            } catch {
+                let err = error as? UpdateError ?? UpdateError(error.localizedDescription, network: true)
+                if userInitiated {
+                    alert("Couldn’t update Formation", err.errorDescription ?? "Unknown error.")
+                } else if !err.isNetwork {
+                    // Tell the owner once per failure, not every day.
+                    defaults.set(Date(), forKey: "lastUpdateCheck")
+                    let message = err.errorDescription ?? "Unknown error."
+                    if defaults.string(forKey: "lastUpdateFailure") != message {
+                        defaults.set(message, forKey: "lastUpdateFailure")
+                        alert("Formation couldn’t update itself", message + "\n\nUse Check for updates in the menu to try again.")
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Steps
+
+    private struct Release: Decodable {
+        struct Asset: Decodable {
+            let name: String
+            let browserDownloadUrl: URL
+        }
+        let tagName: String
+        let assets: [Asset]
+    }
+
+    /// Returns true when an update was installed and a relaunch is under way.
+    private func checkAndInstall() async throws -> Bool {
+        var req = URLRequest(url: Self.latestReleaseURL)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 30
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("Formation/\(AppVersion.current)", forHTTPHeaderField: "User-Agent")
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: req)
+        } catch {
+            throw UpdateError("Couldn’t reach GitHub: \(error.localizedDescription)", network: true)
+        }
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 404 {
+            throw UpdateError("No published release was found on GitHub. (If the repository is private, Formation can’t see its releases.)")
+        }
+        guard status == 200 else { throw UpdateError("GitHub answered with status \(status).", network: true) }
+
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let release = try? decoder.decode(Release.self, from: data) else {
+            throw UpdateError("GitHub’s release information couldn’t be read.")
+        }
+        let version = release.tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+        guard AppVersion.isNewer(version, than: AppVersion.current) else { return false }
+        guard let asset = release.assets.first(where: { $0.name == Self.assetName }) else {
+            throw UpdateError("Release \(version) has no \(Self.assetName) attached.")
+        }
+        try await install(version: version, from: asset.browserDownloadUrl)
+        return true
+    }
+
+    private func install(version: String, from url: URL) async throws {
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("FormationUpdate-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        // Download
+        let downloaded: URL
+        let response: URLResponse
+        do {
+            (downloaded, response) = try await URLSession.shared.download(from: url)
+        } catch {
+            throw UpdateError("Couldn’t download version \(version): \(error.localizedDescription)", network: true)
+        }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw UpdateError("Couldn’t download version \(version).", network: true)
+        }
+        let zip = work.appendingPathComponent(Self.assetName)
+        try fm.moveItem(at: downloaded, to: zip)
+
+        // Unzip
+        let unzipped = work.appendingPathComponent("unzipped", isDirectory: true)
+        guard try runTool("/usr/bin/ditto", ["-x", "-k", zip.path, unzipped.path]) == 0 else {
+            throw UpdateError("The downloaded update couldn’t be unzipped.")
+        }
+        let newApp = unzipped.appendingPathComponent("Formation.app", isDirectory: true)
+        guard fm.fileExists(atPath: newApp.path) else {
+            throw UpdateError("The downloaded update doesn’t contain Formation.app.")
+        }
+
+        // Verify: same certificate and identity as the running app
+        try verifySignature(of: newApp)
+        _ = try? runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", newApp.path])
+
+        // Replace in place, keeping the old copy until the new one is in
+        let dest = Bundle.main.bundleURL
+        let backup = dest.deletingLastPathComponent()
+            .appendingPathComponent(".Formation-previous-\(UUID().uuidString).app", isDirectory: true)
+        do {
+            try fm.moveItem(at: dest, to: backup)
+        } catch {
+            throw UpdateError("Couldn’t replace \(dest.path): \(error.localizedDescription)")
+        }
+        do {
+            try fm.moveItem(at: newApp, to: dest)
+        } catch {
+            try? fm.moveItem(at: backup, to: dest)
+            throw UpdateError("Couldn’t install the new version: \(error.localizedDescription)")
+        }
+        try? fm.removeItem(at: backup)
+        _ = try? runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", dest.path])
+
+        // Relaunch once this process has exited
+        defaults.set(version, forKey: "updatedTo")
+        defaults.removeObject(forKey: "lastUpdateFailure")
+        let relauncher = Process()
+        relauncher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        relauncher.arguments = ["-c", "while /bin/kill -0 \(getpid()) 2>/dev/null; do /bin/sleep 0.2; done; /usr/bin/open \"$0\"", dest.path]
+        try relauncher.run()
+        NSApp.terminate(nil)
+    }
+
+    private func verifySignature(of app: URL) throws {
+        var selfCode: SecCode?
+        var selfStatic: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecCodeCopySelf([], &selfCode) == errSecSuccess, let me = selfCode,
+              SecCodeCopyStaticCode(me, [], &selfStatic) == errSecSuccess, let mine = selfStatic,
+              SecCodeCopyDesignatedRequirement(mine, [], &requirement) == errSecSuccess, let req = requirement else {
+            throw UpdateError("This copy of Formation isn’t signed, so updates can’t be verified. Install the latest release by hand once (see INSTALL.md).")
+        }
+        var text: CFString?
+        if SecRequirementCopyString(req, [], &text) == errSecSuccess, let t = text as String?, t.contains("cdhash") {
+            throw UpdateError("This copy of Formation is signed ad hoc, so updates can’t be verified. Install the latest release by hand once (see INSTALL.md).")
+        }
+        var newStatic: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &newStatic) == errSecSuccess, let candidate = newStatic else {
+            throw UpdateError("The downloaded update’s signature couldn’t be read, so it wasn’t installed.")
+        }
+        let flags = SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate)
+        let status = SecStaticCodeCheckValidity(candidate, flags, req)
+        guard status == errSecSuccess else {
+            throw UpdateError("The downloaded update isn’t signed with Formation’s certificate (code \(status)), so it wasn’t installed.")
+        }
+    }
+
+    @discardableResult
+    private func runTool(_ path: String, _ args: [String]) throws -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        try p.run()
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+}
+
 // MARK: - App
 
 struct Target {
@@ -260,6 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private let store = WorkspaceStore()
+    private let updater = Updater()
     private var target: Target?
 
     private let gapOptions: [(String, CGFloat)] = [("None", 0), ("Small (6 pt)", 6), ("Medium (12 pt)", 12), ("Large (20 pt)", 20)]
@@ -284,6 +527,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.autoenablesItems = false
         statusItem.menu = menu
         if !AX.trusted { AX.promptForTrust() }
+        updater.notice = { [weak self] text in self?.showNotice(text) }
+        updater.alert = { [weak self] title, text in self?.info(title, text) }
+        updater.start()
     }
 
     // Called each time the menu is about to open: capture the window the user was in, then rebuild.
@@ -361,6 +607,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(workspacesItem())
         menu.addItem(settingsItem())
         menu.addItem(.separator())
+        menu.addItem(item("Check for updates…", #selector(checkForUpdates)))
+        let version = NSMenuItem(title: "Version \(AppVersion.current)", action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        menu.addItem(version)
         menu.addItem(item("Quit Formation", #selector(quit)))
     }
 
@@ -607,6 +857,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AX.promptForTrust()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func checkForUpdates() { updater.check(userInitiated: true) }
+
+    /// Shows a short message beside the menu bar icon for a few seconds; no click needed.
+    private func showNotice(_ text: String) {
+        guard let button = statusItem.button else { return }
+        button.imagePosition = .imageLeading
+        button.title = " " + text
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            self?.statusItem.button?.title = ""
+            self?.statusItem.button?.imagePosition = .imageOnly
         }
     }
 
