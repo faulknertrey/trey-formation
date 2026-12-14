@@ -23,9 +23,13 @@ Any Mac: follow [INSTALL.md](INSTALL.md) (download the latest release; it update
   as the running app, replaces itself in place and relaunches. The repo must be public for this to work.
 
 ## Use
-Click a window, then click the menu bar icon and pick a zone. Every column has Top / Bottom variants.
-Workspaces > Save Current Arrangement snapshots every visible window; Restore puts them back
-(launching apps that aren't running, if that option is on). Export/Import moves workspaces between Macs.
+Click a window, then left-click the menu bar icon to open the panel. The header shows which window will move.
+- Preset tiles: click a section to snap. Clicking near the top or bottom of a full-height section snaps to that half.
+- Grid (12 × 6): drag across cells for any rectangle; a single click takes that column at full height.
+- Workspaces: click a thumbnail to restore it; the last tile saves the current arrangement.
+- Undo puts the last moved windows back. The panel stays open until you click the icon, × or press Esc
+  (Settings › Close panel after snapping changes that).
+Right-click the icon for workspace management (overwrite, delete, export, import), settings, updates and Quit.
 Layouts are stored as screen fractions, so they adapt to whatever monitor each Mac has.
 
 ## Notes

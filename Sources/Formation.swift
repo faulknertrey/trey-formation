@@ -1,6 +1,6 @@
 // Formation — a menu bar window manager tuned for ultrawide (32:9) displays.
-// Snap the frontmost window into thirds, focus-center, halves or quarter columns
-// (each column also splits top/bottom), and save/restore named workspaces.
+// Left-click the menu bar icon for a floating panel: preset tiles, a 12 × 6 drag grid and workspace
+// thumbnails snap the most recently focused window. Right-click for workspaces management and settings.
 // Layouts are fractions of the screen, so they work on any Mac and any monitor.
 
 import AppKit
@@ -10,52 +10,63 @@ import UniformTypeIdentifiers
 
 // MARK: - Layout model (fractions of the screen's visible area, origin top-left)
 
-struct Zone {
-    let title: String
-    let rect: CGRect
+struct Preset {
+    let name: String
+    let sections: [CGRect]
 }
 
-struct LayoutGroup {
-    let title: String
-    let sections: [[Zone]]
+func col(_ x: CGFloat, _ w: CGFloat, y: CGFloat = 0, h: CGFloat = 1) -> CGRect {
+    CGRect(x: x, y: y, width: w, height: h)
 }
 
-func column(_ name: String, x: CGFloat, w: CGFloat) -> [Zone] {
-    [
-        Zone(title: name, rect: CGRect(x: x, y: 0, width: w, height: 1)),
-        Zone(title: "\(name) – Top", rect: CGRect(x: x, y: 0, width: w, height: 0.5)),
-        Zone(title: "\(name) – Bottom", rect: CGRect(x: x, y: 0.5, width: w, height: 0.5)),
-    ]
-}
-
-let layoutGroups: [LayoutGroup] = [
-    LayoutGroup(title: "Thirds", sections: [
-        column("Left Third", x: 0, w: 1.0 / 3),
-        column("Center Third", x: 1.0 / 3, w: 1.0 / 3),
-        column("Right Third", x: 2.0 / 3, w: 1.0 / 3),
-        column("Left Two-Thirds", x: 0, w: 2.0 / 3),
-        column("Right Two-Thirds", x: 1.0 / 3, w: 2.0 / 3),
-    ]),
-    LayoutGroup(title: "Focus Center (25 / 50 / 25)", sections: [
-        column("Left Side", x: 0, w: 0.25),
-        column("Center Focus", x: 0.25, w: 0.5),
-        column("Right Side", x: 0.75, w: 0.25),
-        column("Left Side + Center", x: 0, w: 0.75),
-        column("Center + Right Side", x: 0.25, w: 0.75),
-    ]),
-    LayoutGroup(title: "Halves", sections: [
-        column("Left Half", x: 0, w: 0.5),
-        column("Right Half", x: 0.5, w: 0.5),
-    ]),
-    LayoutGroup(title: "Quarter Columns", sections: [
-        column("Column 1", x: 0, w: 0.25),
-        column("Column 2", x: 0.25, w: 0.25),
-        column("Column 3", x: 0.5, w: 0.25),
-        column("Column 4", x: 0.75, w: 0.25),
-    ]),
+let presets: [Preset] = [
+    Preset(name: "Halves", sections: [col(0, 0.5), col(0.5, 0.5)]),
+    Preset(name: "Thirds", sections: [col(0, 1.0 / 3), col(1.0 / 3, 1.0 / 3), col(2.0 / 3, 1.0 / 3)]),
+    Preset(name: "Focus", sections: [col(0, 0.25), col(0.25, 0.5), col(0.75, 0.25)]),
+    Preset(name: "Focus, right split", sections: [col(0, 0.25), col(0.25, 0.5),
+                                                   col(0.75, 0.25, y: 0, h: 0.5), col(0.75, 0.25, y: 0.5, h: 0.5)]),
 ]
 
-let maximizeZone = CGRect(x: 0, y: 0, width: 1, height: 1)
+/// Clicking this close to the top or bottom of a full-height tile section snaps to that half (as in 1.0's picker).
+let tileHalfBand: CGFloat = 0.3
+let gridColumns = 12
+let gridRows = 6
+
+func gcd(_ a: Int, _ b: Int) -> Int { b == 0 ? a : gcd(b, a % b) }
+
+/// "1/6 · 853 px wide · top third"
+@MainActor
+func describe(_ z: CGRect, on screen: NSScreen?) -> String {
+    var parts: [String] = []
+    let n = Int((z.width * 12).rounded())
+    if n >= 12 {
+        parts.append("Full width")
+    } else if abs(CGFloat(n) / 12 - z.width) < 0.002 {
+        let g = gcd(n, 12)
+        parts.append("\(n / g)/\(12 / g)")
+    } else {
+        parts.append("\(Int((z.width * 100).rounded()))%")
+    }
+    if let s = screen {
+        let w = Int((z.width * s.visibleFrame.width).rounded())
+        parts.append("\(w) \(s.backingScaleFactor > 1 ? "pt" : "px") wide")
+    }
+    let top = Int((z.minY * 6).rounded()), rows = Int((z.height * 6).rounded())
+    switch (top, rows) {
+    case (0, 6): parts.append("full height")
+    case (0, 3): parts.append("top half")
+    case (3, 3): parts.append("bottom half")
+    case (0, 2): parts.append("top third")
+    case (2, 2): parts.append("middle third")
+    case (4, 2): parts.append("bottom third")
+    case (0, 4): parts.append("top two-thirds")
+    case (2, 4): parts.append("bottom two-thirds")
+    default:
+        let g = gcd(rows, 6)
+        parts.append("\(rows / g)/\(6 / g) height")
+    }
+    return parts.joined(separator: " · ")
+}
 
 // MARK: - Workspace model
 
@@ -223,28 +234,6 @@ enum Geo {
             height: cocoa.height / vf.height
         )
     }
-}
-
-// MARK: - Menu icons
-
-@MainActor
-func zoneIcon(_ r: CGRect) -> NSImage {
-    let img = NSImage(size: NSSize(width: 34, height: 12), flipped: true) { bounds in
-        let outer = bounds.insetBy(dx: 0.5, dy: 0.5)
-        NSColor.black.withAlphaComponent(0.4).setStroke()
-        let frame = NSBezierPath(roundedRect: outer, xRadius: 2, yRadius: 2)
-        frame.lineWidth = 1
-        frame.stroke()
-        let z = CGRect(x: outer.minX + r.minX * outer.width,
-                       y: outer.minY + r.minY * outer.height,
-                       width: r.width * outer.width,
-                       height: r.height * outer.height).insetBy(dx: 1.5, dy: 1.5)
-        NSColor.black.setFill()
-        NSBezierPath(roundedRect: z, xRadius: 1, yRadius: 1).fill()
-        return true
-    }
-    img.isTemplate = true
-    return img
 }
 
 // MARK: - Updates (GitHub Releases)
@@ -489,6 +478,425 @@ final class Updater {
     }
 }
 
+// MARK: - Panel views
+
+/// Base for the 32:9 miniatures: flipped (origin top-left, like zones), tracks the pointer, takes the first click.
+@MainActor
+class MiniView: NSView {
+    var hover: NSPoint?
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach { removeTrackingArea($0) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseMoved(with event: NSEvent) { hover = convert(event.locationInWindow, from: nil); hoverChanged() }
+    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseExited(with event: NSEvent) { hover = nil; hoverChanged() }
+    func hoverChanged() { needsDisplay = true }
+
+    var screenRect: CGRect { bounds.insetBy(dx: 0.5, dy: 0.5) }
+
+    /// Fraction of the miniature screen under a point.
+    func unit(_ p: NSPoint) -> CGPoint {
+        CGPoint(x: min(max((p.x - screenRect.minX) / screenRect.width, 0), 0.9999),
+                y: min(max((p.y - screenRect.minY) / screenRect.height, 0), 0.9999))
+    }
+
+    func rect(_ z: CGRect, inset: CGFloat = 1.5) -> CGRect {
+        CGRect(x: screenRect.minX + z.minX * screenRect.width, y: screenRect.minY + z.minY * screenRect.height,
+               width: z.width * screenRect.width, height: z.height * screenRect.height).insetBy(dx: inset, dy: inset)
+    }
+
+    func drawScreen(highlighted: Bool = false) {
+        let p = NSBezierPath(roundedRect: screenRect, xRadius: 4, yRadius: 4)
+        NSColor.labelColor.withAlphaComponent(0.05).setFill()
+        p.fill()
+        (highlighted ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
+        p.lineWidth = highlighted ? 1.5 : 1
+        p.stroke()
+    }
+
+    func fill(_ z: CGRect, _ color: NSColor) {
+        color.setFill()
+        NSBezierPath(roundedRect: rect(z), xRadius: 2.5, yRadius: 2.5).fill()
+    }
+}
+
+var accentFill: NSColor { NSColor.controlAccentColor.withAlphaComponent(0.85) }
+var sectionFill: NSColor { NSColor.labelColor.withAlphaComponent(0.14) }
+
+/// One preset: click a section to snap there. Top or bottom edge of a full-height section = that half.
+final class PresetTileView: MiniView {
+    let preset: Preset
+    var onSnap: (CGRect) -> Void = { _ in }
+    var onHover: (CGRect?) -> Void = { _ in }
+
+    init(_ preset: Preset) {
+        self.preset = preset
+        super.init(frame: .zero)
+        toolTip = preset.name
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func zone(at p: NSPoint) -> CGRect? {
+        let u = unit(p)
+        guard let s = preset.sections.first(where: { $0.contains(u) }) else { return nil }
+        guard s.height > 0.99 else { return s }
+        if u.y < tileHalfBand { return col(s.minX, s.width, y: 0, h: 0.5) }
+        if u.y > 1 - tileHalfBand { return col(s.minX, s.width, y: 0.5, h: 0.5) }
+        return s
+    }
+
+    override func hoverChanged() { super.hoverChanged(); onHover(hover.flatMap(zone(at:))) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawScreen()
+        preset.sections.forEach { fill($0, sectionFill) }
+        if let h = hover, let z = zone(at: h) { fill(z, accentFill) }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if let z = zone(at: convert(event.locationInWindow, from: nil)) { onSnap(z) }
+    }
+}
+
+/// 12 × 6 grid: drag from one cell to another to pick a rectangle; a plain click picks that cell's whole column.
+final class GridView: MiniView {
+    var onSnap: (CGRect) -> Void = { _ in }
+    var onHover: (CGRect?) -> Void = { _ in }
+    private var start: (c: Int, r: Int)?
+    private var current: (c: Int, r: Int)?
+
+    func cell(_ p: NSPoint) -> (c: Int, r: Int) {
+        let u = unit(p)
+        return (Int(u.x * CGFloat(gridColumns)), Int(u.y * CGFloat(gridRows)))
+    }
+
+    func zone(from a: (c: Int, r: Int), to b: (c: Int, r: Int)) -> CGRect {
+        let cw = 1 / CGFloat(gridColumns), rh = 1 / CGFloat(gridRows)
+        if a == b { return col(CGFloat(a.c) * cw, cw) }
+        let c0 = min(a.c, b.c), c1 = max(a.c, b.c), r0 = min(a.r, b.r), r1 = max(a.r, b.r)
+        return CGRect(x: CGFloat(c0) * cw, y: CGFloat(r0) * rh, width: CGFloat(c1 - c0 + 1) * cw, height: CGFloat(r1 - r0 + 1) * rh)
+    }
+
+    private var selection: CGRect? {
+        if let s = start, let c = current { return zone(from: s, to: c) }
+        if let h = hover { let c = cell(h); return zone(from: c, to: c) }
+        return nil
+    }
+
+    override func hoverChanged() { super.hoverChanged(); if start == nil { onHover(selection) } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawScreen()
+        let cw = screenRect.width / CGFloat(gridColumns), rh = screenRect.height / CGFloat(gridRows)
+        let lines = NSBezierPath()
+        for i in 1..<gridColumns {
+            let x = (screenRect.minX + CGFloat(i) * cw).rounded() + 0.5
+            lines.move(to: NSPoint(x: x, y: screenRect.minY)); lines.line(to: NSPoint(x: x, y: screenRect.maxY))
+        }
+        for j in 1..<gridRows {
+            let y = (screenRect.minY + CGFloat(j) * rh).rounded() + 0.5
+            lines.move(to: NSPoint(x: screenRect.minX, y: y)); lines.line(to: NSPoint(x: screenRect.maxX, y: y))
+        }
+        NSColor.separatorColor.setStroke()
+        lines.lineWidth = 1
+        lines.stroke()
+        if let z = selection { fill(z, start == nil ? sectionFill.withAlphaComponent(0.25) : accentFill) }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        start = cell(convert(event.locationInWindow, from: nil))
+        current = start
+        needsDisplay = true
+        onHover(selection)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        hover = convert(event.locationInWindow, from: nil)
+        current = cell(hover!)
+        needsDisplay = true
+        onHover(selection)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let z = selection
+        start = nil
+        current = nil
+        needsDisplay = true
+        if let z { onSnap(z) }
+    }
+}
+
+/// A saved workspace: each window's app icon drawn in its saved rectangle. Click to restore.
+final class WorkspaceThumbView: MiniView {
+    let workspace: Workspace?          // nil = the "Save current" tile
+    var onClick: () -> Void = {}
+    static var iconCache: [String: NSImage] = [:]
+
+    init(_ ws: Workspace?) {
+        workspace = ws
+        super.init(frame: .zero)
+        if let ws {
+            var apps: [String] = []
+            for w in ws.windows where !apps.contains(w.appName) { apps.append(w.appName) }
+            toolTip = "Restore “\(ws.name)”: " + apps.joined(separator: ", ")
+        } else {
+            toolTip = "Save the current window arrangement as a workspace"
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    static func icon(_ bundleID: String) -> NSImage? {
+        if let i = iconCache[bundleID] { return i }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let i = NSWorkspace.shared.icon(forFile: url.path)
+        iconCache[bundleID] = i
+        return i
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ws = workspace else {
+            let p = NSBezierPath(roundedRect: screenRect, xRadius: 4, yRadius: 4)
+            p.setLineDash([3, 3], count: 2, phase: 0)
+            (hover != nil ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
+            p.stroke()
+            let color: NSColor = hover != nil ? .controlAccentColor : .secondaryLabelColor
+            if let plus = NSImage(systemSymbolName: "plus", accessibilityDescription: "Save current")?
+                .withSymbolConfiguration(.init(paletteColors: [color])) {
+                let s: CGFloat = 14
+                plus.draw(in: NSRect(x: bounds.midX - s / 2, y: bounds.midY - s / 2, width: s, height: s))
+            }
+            return
+        }
+        drawScreen(highlighted: hover != nil)
+        for w in ws.windows {
+            let r = rect(w.frame.intersection(CGRect(x: 0, y: 0, width: 1, height: 1)), inset: 1)
+            guard r.width > 2, r.height > 2 else { continue }
+            sectionFill.setFill()
+            NSBezierPath(roundedRect: r, xRadius: 2, yRadius: 2).fill()
+            let s = min(r.width, r.height, 28) * 0.8
+            WorkspaceThumbView.icon(w.bundleID)?.draw(in: NSRect(x: r.midX - s / 2, y: r.midY - s / 2, width: s, height: s),
+                                                      from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick() }
+    }
+}
+
+final class FirstMouseButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+final class FormationPanel: NSPanel {
+    var onEscape: () -> Void = {}
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { onEscape() }
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 53 { onEscape() } else { super.keyDown(with: event) }
+    }
+}
+
+// MARK: - Panel
+
+@MainActor
+final class PanelController {
+    static let width: CGFloat = 560
+    static let hint = "Click a section to snap. Top or bottom edge of a tile = that half. Drag on the grid for any size."
+
+    let panel: FormationPanel
+    var onSnap: (CGRect) -> Void = { _ in }
+    var onUndo: () -> Void = {}
+    var onClose: () -> Void = {}
+    var onRestore: (Workspace) -> Void = { _ in }
+    var onSave: () -> Void = {}
+    var targetScreen: () -> NSScreen? = { nil }
+
+    private let header = NSTextField(labelWithString: "")
+    private let readout = NSTextField(labelWithString: PanelController.hint)
+    private let undoButton = FirstMouseButton()
+    private let workspaceRows = NSStackView()
+
+    init() {
+        panel = FormationPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 300),
+                               styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.level = .floating
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovableByWindowBackground = false
+        build()
+    }
+
+    private func label(_ s: String, size: CGFloat = 11, color: NSColor = .secondaryLabelColor) -> NSTextField {
+        let l = NSTextField(labelWithString: s)
+        l.font = .systemFont(ofSize: size)
+        l.textColor = color
+        l.alignment = .center
+        l.lineBreakMode = .byTruncatingTail
+        return l
+    }
+
+    private func button(_ symbol: String, _ title: String, _ action: Selector) -> FirstMouseButton {
+        let b = FirstMouseButton()
+        b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        b.title = title
+        b.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+        b.bezelStyle = .inline
+        b.isBordered = !title.isEmpty
+        b.controlSize = .small
+        b.target = self
+        b.action = action
+        b.toolTip = title.isEmpty ? "Close (Esc)" : nil
+        return b
+    }
+
+    private func aspect(_ v: NSView) -> NSView {
+        v.translatesAutoresizingMaskIntoConstraints = false
+        v.heightAnchor.constraint(equalTo: v.widthAnchor, multiplier: 9.0 / 32.0).isActive = true
+        return v
+    }
+
+    private func captioned(_ v: NSView, _ caption: String) -> NSStackView {
+        let s = NSStackView(views: [aspect(v), label(caption)])
+        s.orientation = .vertical
+        s.spacing = 3
+        s.alignment = .centerX
+        v.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
+        return s
+    }
+
+    private func row(_ views: [NSView]) -> NSStackView {
+        let r = NSStackView(views: views)
+        r.orientation = .horizontal
+        r.distribution = .fillEqually
+        r.spacing = 8
+        r.alignment = .top
+        return r
+    }
+
+    private func build() {
+        let effect = NSVisualEffectView()
+        effect.material = .popover
+        effect.state = .active
+        effect.blendingMode = .behindWindow
+        effect.maskImage = NSImage(size: NSSize(width: 25, height: 25), flipped: false) { r in
+            NSBezierPath(roundedRect: r, xRadius: 12, yRadius: 12).fill()
+            return true
+        }
+        effect.maskImage?.capInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        effect.maskImage?.resizingMode = .stretch
+        panel.contentView = effect
+
+        header.font = .systemFont(ofSize: 13, weight: .medium)
+        header.lineBreakMode = .byTruncatingTail
+        header.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        undoButton.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "Undo")
+        undoButton.title = "Undo"
+        undoButton.imagePosition = .imageLeading
+        undoButton.bezelStyle = .inline
+        undoButton.controlSize = .small
+        undoButton.target = self
+        undoButton.action = #selector(undo)
+        undoButton.isEnabled = false
+        undoButton.toolTip = "Put the last moved windows back"
+        let close = button("xmark", "", #selector(closePanel))
+        let top = NSStackView(views: [header, NSView(), undoButton, close])
+        top.orientation = .horizontal
+        top.spacing = 8
+
+        let tiles = presets.map { p -> NSView in
+            let t = PresetTileView(p)
+            t.onSnap = { [weak self] z in self?.onSnap(z) }
+            t.onHover = { [weak self] z in self?.showReadout(z) }
+            return captioned(t, p.name)
+        }
+
+        let grid = GridView()
+        grid.onSnap = { [weak self] z in self?.onSnap(z) }
+        grid.onHover = { [weak self] z in self?.showReadout(z) }
+
+        readout.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        readout.textColor = .secondaryLabelColor
+        readout.lineBreakMode = .byTruncatingTail
+
+        workspaceRows.orientation = .vertical
+        workspaceRows.spacing = 8
+        workspaceRows.alignment = .leading
+
+        let wsLabel = label("Workspaces", size: 11, color: .secondaryLabelColor)
+        wsLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+
+        let stack = NSStackView(views: [top, row(tiles), aspect(grid), readout, wsLabel, workspaceRows])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.setCustomSpacing(4, after: grid)
+        stack.setCustomSpacing(6, after: wsLabel)
+        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 14, right: 12)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        effect.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: effect.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+            stack.widthAnchor.constraint(equalToConstant: Self.width),
+        ])
+        for v in stack.arrangedSubviews where v !== wsLabel {
+            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
+        }
+        panel.onEscape = { [weak self] in self?.onClose() }
+    }
+
+    func setHeader(_ text: String) { header.stringValue = text }
+    func setUndoEnabled(_ on: Bool) { undoButton.isEnabled = on }
+
+    func showReadout(_ z: CGRect?) {
+        readout.stringValue = z.map { describe($0, on: targetScreen()) } ?? Self.hint
+    }
+
+    func setWorkspaces(_ list: [Workspace]) {
+        workspaceRows.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        var items: [NSView] = list.map { ws in
+            let t = WorkspaceThumbView(ws)
+            t.onClick = { [weak self] in self?.onRestore(ws) }
+            return captioned(t, ws.name)
+        }
+        let save = WorkspaceThumbView(nil)
+        save.onClick = { [weak self] in self?.onSave() }
+        items.append(captioned(save, "Save current"))
+        while items.count % 4 != 0 { items.append(NSView()) }
+        for i in stride(from: 0, to: items.count, by: 4) {
+            let r = row(Array(items[i..<i + 4]))
+            workspaceRows.addArrangedSubview(r)
+            r.widthAnchor.constraint(equalTo: workspaceRows.widthAnchor).isActive = true
+        }
+        resizeKeepingTop()
+    }
+
+    func resizeKeepingTop() {
+        guard let content = panel.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        let size = content.fittingSize
+        let top = panel.frame.maxY
+        panel.setFrame(NSRect(x: panel.frame.minX, y: top - size.height, width: size.width, height: size.height), display: true)
+    }
+
+    @objc private func undo() { onUndo() }
+    @objc private func closePanel() { onClose() }
+}
+
 // MARK: - App
 
 struct Target {
@@ -497,13 +905,33 @@ struct Target {
     let title: String
 }
 
+struct UndoEntry {
+    let pid: pid_t
+    let window: AXUIElement
+    let frame: CGRect
+}
+
+/// AX notifications (focused window or its title changed) arrive on the main run loop.
+private let axCallback: AXObserverCallback = { _, _, _, refcon in
+    guard let refcon else { return }
+    let delegate = Unmanaged<AppDelegate>.fromOpaque(refcon).takeUnretainedValue()
+    MainActor.assumeIsolated { delegate.refreshTarget() }
+}
+
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
     private let store = WorkspaceStore()
     private let updater = Updater()
+    private let panelController = PanelController()
+    private var panel: FormationPanel { panelController.panel }
+
     private var target: Target?
+    private var trackedApp: NSRunningApplication?
+    private var observer: AXObserver?
+    private var observedWindow: AXUIElement?
+    private var undoEntries: [UndoEntry] = [] { didSet { panelController.setUndoEnabled(!undoEntries.isEmpty) } }
 
     private let gapOptions: [(String, CGFloat)] = [("None", 0), ("Small (6 pt)", 6), ("Medium (12 pt)", 12), ("Large (20 pt)", 20)]
 
@@ -517,31 +945,111 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         set { UserDefaults.standard.set(newValue, forKey: "launchMissingApps") }
     }
 
+    private var closeAfterSnap: Bool {
+        get { UserDefaults.standard.bool(forKey: "closeAfterSnap") }
+        set { UserDefaults.standard.set(newValue, forKey: "closeAfterSnap") }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "rectangle.split.3x1", accessibilityDescription: "Formation")
             button.image?.isTemplate = true
+            button.target = self
+            button.action = #selector(statusClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        menu.delegate = self
         menu.autoenablesItems = false
-        statusItem.menu = menu
+
+        panelController.onSnap = { [weak self] z in self?.snap(z) }
+        panelController.onUndo = { [weak self] in self?.undo() }
+        panelController.onClose = { [weak self] in self?.hidePanel() }
+        panelController.onRestore = { [weak self] ws in self?.restore(ws) }
+        panelController.onSave = { [weak self] in self?.saveWorkspace() }
+        panelController.targetScreen = { [weak self] in self?.targetScreen() }
+        panelController.setWorkspaces(store.workspaces)
+
         if !AX.trusted { AX.promptForTrust() }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(appActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        if let app = NSWorkspace.shared.frontmostApplication { track(app) }
+
         updater.notice = { [weak self] text in self?.showNotice(text) }
         updater.alert = { [weak self] title, text in self?.info(title, text) }
         updater.start()
     }
 
-    // Called each time the menu is about to open: capture the window the user was in, then rebuild.
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        target = currentTarget()
-        rebuild()
+    // MARK: Status item and panel
+
+    @objc private func statusClicked(_ sender: Any?) {
+        let e = NSApp.currentEvent
+        if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true {
+            rebuildMenu()
+            statusItem.menu = menu
+            statusItem.button?.performClick(nil)
+            statusItem.menu = nil
+        } else if panel.isVisible {
+            hidePanel()
+        } else {
+            showPanel()
+        }
     }
 
-    private func currentTarget() -> Target? {
-        guard AX.trusted,
-              let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != getpid() else { return nil }
+    private func showPanel() {
+        if observer == nil, let app = trackedApp ?? NSWorkspace.shared.frontmostApplication { track(app) }
+        refreshTarget()
+        panelController.resizeKeepingTop()
+        if let button = statusItem.button, let bw = button.window {
+            let r = bw.convertToScreen(button.convert(button.bounds, to: nil))
+            let vf = (bw.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+            let size = panel.frame.size
+            let x = min(max(r.midX - size.width / 2, vf.minX + 8), vf.maxX - size.width - 8)
+            panel.setFrameOrigin(NSPoint(x: x, y: min(r.minY, vf.maxY) - 6 - size.height))
+        }
+        panel.orderFrontRegardless()
+        panel.makeKey()
+    }
+
+    private func hidePanel() { panel.orderOut(nil) }
+
+    // MARK: Target tracking (most recently focused window that isn't Formation's)
+
+    @objc private func appActivated(_ note: Notification) {
+        guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        track(app)
+    }
+
+    private func track(_ app: NSRunningApplication) {
+        guard app.processIdentifier != getpid() else { return }
+        trackedApp = app
+        if let old = observer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(old), .defaultMode)
+        }
+        observer = nil
+        observedWindow = nil
+        var obs: AXObserver?
+        if AX.trusted, AXObserverCreate(app.processIdentifier, axCallback, &obs) == .success, let obs {
+            let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            AXObserverAddNotification(obs, appEl, kAXFocusedWindowChangedNotification as CFString, refcon)
+            AXObserverAddNotification(obs, appEl, kAXMainWindowChangedNotification as CFString, refcon)
+            CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
+            observer = obs
+        }
+        refreshTarget()
+    }
+
+    func refreshTarget() {
+        guard AX.trusted else {
+            target = nil
+            panelController.setHeader("Formation needs Accessibility access — right-click the icon › Settings")
+            return
+        }
+        if trackedApp?.isTerminated ?? true, let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != getpid() {
+            trackedApp = front
+        }
+        guard let app = trackedApp, !app.isTerminated else { return setNoTarget() }
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         var win: AXUIElement?
         if let w = AX.attr(appEl, kAXFocusedWindowAttribute) {
@@ -551,59 +1059,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             win = AX.standardWindows(pid: app.processIdentifier).first
         }
-        guard let window = win else { return nil }
+        guard let window = win else { return setNoTarget() }
+        if let obs = observer, observedWindow.map({ !CFEqual($0, window) }) ?? true {
+            let refcon = Unmanaged.passUnretained(self).toOpaque()
+            if let old = observedWindow { AXObserverRemoveNotification(obs, old, kAXTitleChangedNotification as CFString) }
+            AXObserverAddNotification(obs, window, kAXTitleChangedNotification as CFString, refcon)
+            observedWindow = window
+        }
         let title = AX.attr(window, kAXTitleAttribute) as? String ?? ""
-        return Target(app: app, window: window, title: title)
+        target = Target(app: app, window: window, title: title)
+        let name = app.localizedName ?? "App"
+        panelController.setHeader(title.isEmpty ? "Moving: \(name)" : "Moving: \(name) — \(title)")
     }
 
-    // MARK: Menu construction
+    private func setNoTarget() {
+        target = nil
+        panelController.setHeader("No window to move — click a window first")
+    }
 
-    private func rebuild() {
-        menu.removeAllItems()
+    private func targetScreen() -> NSScreen? {
+        guard let t = target, let f = AX.frame(t.window) else { return NSScreen.main }
+        return Geo.screen(containing: Geo.flip(f))
+    }
 
-        if !AX.trusted {
-            menu.addItem(item("⚠︎ Grant Accessibility Access…", #selector(openAccessibilitySettings)))
-            menu.addItem(.separator())
+    // MARK: Snapping and undo
+
+    private func snap(_ zone: CGRect) {
+        guard AX.trusted else { return needAccess() }
+        refreshTarget()
+        guard let t = target else { return NSSound.beep() }
+        let current = AX.frame(t.window) ?? .zero
+        let screen = Geo.screen(containing: Geo.flip(current))
+        undoEntries = [UndoEntry(pid: t.app.processIdentifier, window: t.window, frame: current)]
+        AX.withoutEnhancedUI(pid: t.app.processIdentifier) {
+            AX.setFrame(t.window, Geo.axFrame(zone: zone, screen: screen, gap: gap))
         }
+        if closeAfterSnap { hidePanel() }
+    }
 
-        let header: String
-        if let t = target {
-            let name = t.app.localizedName ?? "App"
-            header = t.title.isEmpty ? "Window: \(name)" : "Window: \(name) — \(truncate(t.title, 40))"
-        } else {
-            header = "No window to move — click a window first"
+    private func undo() {
+        let entries = undoEntries
+        undoEntries = []
+        for (pid, group) in Dictionary(grouping: entries, by: { $0.pid }) {
+            AX.withoutEnhancedUI(pid: pid) { group.forEach { AX.setFrame($0.window, $0.frame) } }
         }
-        let h = NSMenuItem(title: header, action: nil, keyEquivalent: "")
-        h.isEnabled = false
-        menu.addItem(h)
-        menu.addItem(.separator())
+    }
 
-        for group in layoutGroups {
-            let parent = NSMenuItem(title: group.title, action: nil, keyEquivalent: "")
-            parent.image = zoneIcon(group.sections.first?.first?.rect ?? maximizeZone)
-            let sub = NSMenu()
-            sub.autoenablesItems = false
-            for (i, section) in group.sections.enumerated() {
-                if i > 0 { sub.addItem(.separator()) }
-                for zone in section {
-                    let it = item(zone.title, #selector(snap(_:)))
-                    it.representedObject = NSValue(rect: zone.rect)
-                    it.image = zoneIcon(zone.rect)
-                    it.isEnabled = target != nil
-                    sub.addItem(it)
+    private func recordUndo(bundleIDs: Set<String>) {
+        var entries: [UndoEntry] = []
+        for bid in bundleIDs {
+            for app in NSRunningApplication.runningApplications(withBundleIdentifier: bid) {
+                for w in AX.standardWindows(pid: app.processIdentifier) {
+                    if let f = AX.frame(w) { entries.append(UndoEntry(pid: app.processIdentifier, window: w, frame: f)) }
                 }
             }
-            parent.submenu = sub
-            menu.addItem(parent)
         }
+        undoEntries = entries
+    }
 
-        let maxItem = item("Maximize", #selector(snap(_:)))
-        maxItem.representedObject = NSValue(rect: maximizeZone)
-        maxItem.image = zoneIcon(maximizeZone)
-        maxItem.isEnabled = target != nil
-        menu.addItem(maxItem)
+    // MARK: Right-click menu
 
-        menu.addItem(.separator())
+    private func rebuildMenu() {
+        menu.removeAllItems()
+        if !AX.trusted {
+            menu.addItem(item("Grant Accessibility access…", #selector(openAccessibilitySettings)))
+            menu.addItem(.separator())
+        }
         menu.addItem(workspacesItem())
         menu.addItem(settingsItem())
         menu.addItem(.separator())
@@ -618,25 +1139,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let parent = NSMenuItem(title: "Workspaces", action: nil, keyEquivalent: "")
         let sub = NSMenu()
         sub.autoenablesItems = false
-
-        if store.workspaces.isEmpty {
-            let none = NSMenuItem(title: "No saved workspaces", action: nil, keyEquivalent: "")
-            none.isEnabled = false
-            sub.addItem(none)
-        } else {
-            for ws in store.workspaces {
-                let it = item("Restore “\(ws.name)”", #selector(restoreWorkspace(_:)))
-                it.representedObject = ws.name
-                it.toolTip = ws.windows.map { $0.appName }.reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }.joined(separator: ", ")
-                sub.addItem(it)
-            }
-        }
-
-        sub.addItem(.separator())
-        sub.addItem(item("Save Current Arrangement…", #selector(saveWorkspace)))
-
+        sub.addItem(item("Save current arrangement…", #selector(saveWorkspace)))
         if !store.workspaces.isEmpty {
-            let update = NSMenuItem(title: "Overwrite with Current Arrangement", action: nil, keyEquivalent: "")
+            let update = NSMenuItem(title: "Overwrite with current arrangement", action: nil, keyEquivalent: "")
             let upSub = NSMenu()
             let del = NSMenuItem(title: "Delete", action: nil, keyEquivalent: "")
             let delSub = NSMenu()
@@ -653,14 +1158,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sub.addItem(update)
             sub.addItem(del)
         }
-
         sub.addItem(.separator())
-        let launch = item("Launch Apps That Aren’t Running", #selector(toggleLaunchMissing))
+        let launch = item("Launch apps that aren’t running", #selector(toggleLaunchMissing))
         launch.state = launchMissingApps ? .on : .off
         sub.addItem(launch)
-        sub.addItem(item("Export Workspaces…", #selector(exportWorkspaces)))
-        sub.addItem(item("Import Workspaces…", #selector(importWorkspaces)))
-
+        sub.addItem(item("Export workspaces…", #selector(exportWorkspaces)))
+        sub.addItem(item("Import workspaces…", #selector(importWorkspaces)))
         parent.submenu = sub
         return parent
     }
@@ -670,7 +1173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sub = NSMenu()
         sub.autoenablesItems = false
 
-        let gapItem = NSMenuItem(title: "Gap Between Windows", action: nil, keyEquivalent: "")
+        let gapItem = NSMenuItem(title: "Gap between windows", action: nil, keyEquivalent: "")
         let gapSub = NSMenu()
         for (label, value) in gapOptions {
             let g = item(label, #selector(setGap(_:)))
@@ -681,11 +1184,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         gapItem.submenu = gapSub
         sub.addItem(gapItem)
 
-        let login = item("Launch at Login", #selector(toggleLoginItem))
+        let closeItem = item("Close panel after snapping", #selector(toggleCloseAfterSnap))
+        closeItem.state = closeAfterSnap ? .on : .off
+        sub.addItem(closeItem)
+
+        let login = item("Launch at login", #selector(toggleLoginItem))
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         sub.addItem(login)
 
-        sub.addItem(item("Open Accessibility Settings…", #selector(openAccessibilitySettings)))
+        sub.addItem(item("Open Accessibility settings…", #selector(openAccessibilitySettings)))
         parent.submenu = sub
         return parent
     }
@@ -694,24 +1201,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let it = NSMenuItem(title: title, action: action, keyEquivalent: "")
         it.target = self
         return it
-    }
-
-    private func truncate(_ s: String, _ n: Int) -> String {
-        s.count > n ? String(s.prefix(n - 1)) + "…" : s
-    }
-
-    // MARK: Snapping
-
-    @objc private func snap(_ sender: NSMenuItem) {
-        guard let zone = (sender.representedObject as? NSValue)?.rectValue else { return }
-        guard AX.trusted else { return needAccess() }
-        guard let t = target ?? currentTarget() else { return }
-        let current = AX.frame(t.window) ?? .zero
-        let screen = Geo.screen(containing: Geo.flip(current))
-        let frame = Geo.axFrame(zone: zone, screen: screen, gap: gap)
-        AX.withoutEnhancedUI(pid: t.app.processIdentifier) {
-            AX.setFrame(t.window, frame)
-        }
     }
 
     // MARK: Workspaces
@@ -745,6 +1234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if store.workspaces.contains(where: { $0.name == name }),
            !confirm("Replace “\(name)”?", "A workspace with this name already exists.", button: "Replace") { return }
         store.upsert(Workspace(name: name, saved: Date(), windows: windows))
+        panelController.setWorkspaces(store.workspaces)
     }
 
     @objc private func overwriteWorkspace(_ sender: NSMenuItem) {
@@ -754,18 +1244,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard !windows.isEmpty else { return }
         guard confirm("Overwrite “\(name)”?", "It will be replaced with the \(windows.count) windows open now.", button: "Overwrite") else { return }
         store.upsert(Workspace(name: name, saved: Date(), windows: windows))
+        panelController.setWorkspaces(store.workspaces)
     }
 
     @objc private func deleteWorkspace(_ sender: NSMenuItem) {
         guard let name = sender.representedObject as? String else { return }
         guard confirm("Delete “\(name)”?", "This can’t be undone.", button: "Delete") else { return }
         store.remove(named: name)
+        panelController.setWorkspaces(store.workspaces)
     }
 
-    @objc private func restoreWorkspace(_ sender: NSMenuItem) {
+    private func restore(_ ws: Workspace) {
         guard AX.trusted else { return needAccess() }
-        guard let name = sender.representedObject as? String,
-              let ws = store.workspaces.first(where: { $0.name == name }) else { return }
+        recordUndo(bundleIDs: Set(ws.windows.map { $0.bundleID }))
 
         var launched = false
         if launchMissingApps {
@@ -789,6 +1280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+        if closeAfterSnap { hidePanel() }
     }
 
     private func place(_ ws: Workspace) {
@@ -831,11 +1323,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) else { return }
         let n = store.importData(data)
+        panelController.setWorkspaces(store.workspaces)
         info(n > 0 ? "Imported \(n) workspace\(n == 1 ? "" : "s")" : "Nothing imported",
              n > 0 ? "Workspaces with the same name were replaced." : "That file isn’t a Formation workspace export.")
     }
 
     // MARK: Settings
+
+    @objc private func toggleCloseAfterSnap() { closeAfterSnap.toggle() }
 
     @objc private func setGap(_ sender: NSMenuItem) {
         if let n = sender.representedObject as? NSNumber { gap = CGFloat(n.doubleValue) }
