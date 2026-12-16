@@ -528,7 +528,7 @@ class MiniView: NSView {
 }
 
 var accentFill: NSColor { NSColor.controlAccentColor.withAlphaComponent(0.85) }
-var sectionFill: NSColor { NSColor.labelColor.withAlphaComponent(0.14) }
+var sectionFill: NSColor { NSColor.controlAccentColor.withAlphaComponent(0.28) }
 
 /// One preset: click a section to snap there. Top or bottom edge of a full-height section = that half.
 final class PresetTileView: MiniView {
@@ -680,7 +680,7 @@ final class WorkspaceThumbView: MiniView {
             guard r.width > 2, r.height > 2 else { continue }
             sectionFill.setFill()
             NSBezierPath(roundedRect: r, xRadius: 2, yRadius: 2).fill()
-            let s = min(r.width, r.height, 28) * 0.8
+            let s = min(r.width, r.height, 28) * 0.62
             WorkspaceThumbView.icon(w.bundleID)?.draw(in: NSRect(x: r.midX - s / 2, y: r.midY - s / 2, width: s, height: s),
                                                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         }
@@ -713,7 +713,7 @@ final class FormationPanel: NSPanel {
 @MainActor
 final class PanelController {
     static let width: CGFloat = 560
-    static let hint = "Click a section to snap. Top or bottom edge of a tile = that half. Drag on the grid for any size."
+    static let hint = "Drag across the grid to pick any size."
 
     let panel: FormationPanel
     var onSnap: (CGRect) -> Void = { _ in }
@@ -775,14 +775,15 @@ final class PanelController {
     private let wsLabel = NSTextField(labelWithString: "Workspaces")
     private let layoutsLabel = NSTextField(labelWithString: "Layouts")
     private let customLabel = NSTextField(labelWithString: "Custom")
+    private let layoutsTip = NSTextField(labelWithString: "Click near a tile's top or bottom edge for that half")
     private var closeButton: FirstMouseButton!
     private var tiles: [(PresetTileView, NSTextField)] = []
     private let grid = GridView()
     private var workspaceItems: [(WorkspaceThumbView, NSTextField)] = []
 
     private func sectionLabel(_ l: NSTextField) {
-        l.font = .systemFont(ofSize: 11, weight: .semibold)
-        l.textColor = .secondaryLabelColor
+        l.font = .systemFont(ofSize: 12, weight: .semibold)
+        l.textColor = .labelColor
         content.addSubview(l)
     }
 
@@ -819,11 +820,15 @@ final class PanelController {
         content.addSubview(undoButton)
 
         closeButton = button("xmark.circle.fill", "", #selector(closePanel))
-        closeButton.contentTintColor = .tertiaryLabelColor
-        closeButton.symbolConfiguration = .init(pointSize: 15, weight: .regular)
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.symbolConfiguration = .init(pointSize: 17, weight: .medium)
         content.addSubview(closeButton)
 
         sectionLabel(layoutsLabel)
+        layoutsTip.font = .systemFont(ofSize: 11)
+        layoutsTip.textColor = .secondaryLabelColor
+        layoutsTip.alignment = .right
+        content.addSubview(layoutsTip)
         for p in presets {
             let t = PresetTileView(p)
             t.onSnap = { [weak self] z in self?.onSnap(z) }
@@ -864,8 +869,9 @@ final class PanelController {
         y += 22 + 14
 
         // Layouts: 2 × 2 tiles, each a 32:9 miniature with its name underneath
-        layoutsLabel.frame = NSRect(x: x0, y: y, width: inner, height: 14)
-        y += 14 + 6
+        layoutsLabel.frame = NSRect(x: x0, y: y, width: inner, height: 16)
+        layoutsTip.frame = NSRect(x: x0 + 80, y: y + 1, width: inner - 80, height: 15)
+        y += 16 + 6
         let tw = (inner - Self.gap) / 2, th = (tw * 9 / 32).rounded()
         for (i, (t, c)) in tiles.enumerated() {
             let col = CGFloat(i % 2), rowY = y + CGFloat(i / 2) * (th + 3 + Self.captionH + 10)
@@ -876,8 +882,8 @@ final class PanelController {
         y += rows * (th + 3 + Self.captionH) + (rows - 1) * 10 + 14
 
         // Custom: drag grid plus readout
-        customLabel.frame = NSRect(x: x0, y: y, width: inner, height: 14)
-        y += 14 + 6
+        customLabel.frame = NSRect(x: x0, y: y, width: inner, height: 16)
+        y += 16 + 6
         let gh = (inner * 9 / 32).rounded()
         grid.frame = NSRect(x: x0, y: y, width: inner, height: gh)
         y += gh + 6
@@ -885,8 +891,8 @@ final class PanelController {
         y += 16 + 14
 
         // Workspaces: 4 per row
-        wsLabel.frame = NSRect(x: x0, y: y, width: inner, height: 14)
-        y += 14 + 6
+        wsLabel.frame = NSRect(x: x0, y: y, width: inner, height: 16)
+        y += 16 + 6
         let ww = (inner - 3 * 10) / 4, wh = (ww * 9 / 32).rounded()
         for (i, (t, c)) in workspaceItems.enumerated() {
             let col = CGFloat(i % 4), rowY = y + CGFloat(i / 4) * (wh + 3 + Self.captionH + 10)
