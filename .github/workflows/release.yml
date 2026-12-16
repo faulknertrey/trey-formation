@@ -93,6 +93,23 @@ jobs:
       - name: Build
         run: bash build.sh --ci
 
+      - name: Render panel snapshots (layout check)
+        if: env.IS_RELEASE != 'true'
+        run: |
+          mkdir -p build/snapshots
+          FORMATION_SNAPSHOT=$PWD/build/snapshots/panel-light.png build/Formation.app/Contents/MacOS/Formation
+          FORMATION_SNAPSHOT=$PWD/build/snapshots/panel-dark.png FORMATION_SNAPSHOT_DARK=1 build/Formation.app/Contents/MacOS/Formation
+          # Also print them (base64) so they can be read from the log without artifact downloads.
+          for f in build/snapshots/*.png; do echo "SNAPSHOT-BEGIN $(basename "$f")"; base64 -i "$f" | fold -w 76; echo "SNAPSHOT-END"; done
+
+      - name: Upload panel snapshots
+        if: env.IS_RELEASE != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: panel-snapshots-${{ github.sha }}
+          path: build/snapshots
+          retention-days: 7
+
       - name: Publish release
         if: env.IS_RELEASE == 'true'
         env:

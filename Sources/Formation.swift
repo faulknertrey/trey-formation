@@ -528,7 +528,7 @@ class MiniView: NSView {
 }
 
 var accentFill: NSColor { NSColor.controlAccentColor.withAlphaComponent(0.85) }
-var sectionFill: NSColor { NSColor.labelColor.withAlphaComponent(0.14) }
+var sectionFill: NSColor { NSColor.controlAccentColor.withAlphaComponent(0.28) }
 
 /// One preset: click a section to snap there. Top or bottom edge of a full-height section = that half.
 final class PresetTileView: MiniView {
@@ -680,7 +680,7 @@ final class WorkspaceThumbView: MiniView {
             guard r.width > 2, r.height > 2 else { continue }
             sectionFill.setFill()
             NSBezierPath(roundedRect: r, xRadius: 2, yRadius: 2).fill()
-            let s = min(r.width, r.height, 28) * 0.8
+            let s = min(r.width, r.height, 28) * 0.62
             WorkspaceThumbView.icon(w.bundleID)?.draw(in: NSRect(x: r.midX - s / 2, y: r.midY - s / 2, width: s, height: s),
                                                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         }
@@ -689,6 +689,10 @@ final class WorkspaceThumbView: MiniView {
     override func mouseUp(with event: NSEvent) {
         if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick() }
     }
+}
+
+final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
 }
 
 final class FirstMouseButton: NSButton {
@@ -709,7 +713,7 @@ final class FormationPanel: NSPanel {
 @MainActor
 final class PanelController {
     static let width: CGFloat = 560
-    static let hint = "Click a section to snap. Top or bottom edge of a tile = that half. Drag on the grid for any size."
+    static let hint = "Drag across the grid to pick any size."
 
     let panel: FormationPanel
     var onSnap: (CGRect) -> Void = { _ in }
@@ -722,7 +726,6 @@ final class PanelController {
     private let header = NSTextField(labelWithString: "")
     private let readout = NSTextField(labelWithString: PanelController.hint)
     private let undoButton = FirstMouseButton()
-    private let workspaceRows = NSStackView()
 
     init() {
         panel = FormationPanel(contentRect: NSRect(x: 0, y: 0, width: Self.width, height: 300),
@@ -761,32 +764,31 @@ final class PanelController {
         return b
     }
 
-    private func aspect(_ v: NSView) -> NSView {
-        v.translatesAutoresizingMaskIntoConstraints = false
-        v.heightAnchor.constraint(equalTo: v.widthAnchor, multiplier: 9.0 / 32.0).isActive = true
-        return v
-    }
+    // Layout is done by hand with fixed frames (no Auto Layout): the panel's size is computed, never negotiated,
+    // so it can't grow under the menu bar or let rows overlap.
+    private static let pad: CGFloat = 16
+    private static let inner: CGFloat = width - 2 * pad
+    private static let captionH: CGFloat = 15
+    private static let gap: CGFloat = 12
 
-    private func captioned(_ v: NSView, _ caption: String) -> NSStackView {
-        let s = NSStackView(views: [aspect(v), label(caption)])
-        s.orientation = .vertical
-        s.spacing = 3
-        s.alignment = .centerX
-        v.widthAnchor.constraint(equalTo: s.widthAnchor).isActive = true
-        return s
-    }
+    private let content = FlippedView()
+    private let wsLabel = NSTextField(labelWithString: "Workspaces")
+    private let layoutsLabel = NSTextField(labelWithString: "Layouts")
+    private let customLabel = NSTextField(labelWithString: "Custom")
+    private let layoutsTip = NSTextField(labelWithString: "Click near a tile's top or bottom edge for that half")
+    private var closeButton: FirstMouseButton!
+    private var tiles: [(PresetTileView, NSTextField)] = []
+    private let grid = GridView()
+    private var workspaceItems: [(WorkspaceThumbView, NSTextField)] = []
 
-    private func row(_ views: [NSView]) -> NSStackView {
-        let r = NSStackView(views: views)
-        r.orientation = .horizontal
-        r.distribution = .fillEqually
-        r.spacing = 8
-        r.alignment = .top
-        return r
+    private func sectionLabel(_ l: NSTextField) {
+        l.font = .systemFont(ofSize: 12, weight: .semibold)
+        l.textColor = .labelColor
+        content.addSubview(l)
     }
 
     private func build() {
-        let effect = NSVisualEffectView()
+        let effect = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 300))
         effect.material = .popover
         effect.state = .active
         effect.blendingMode = .behindWindow
@@ -797,10 +799,15 @@ final class PanelController {
         effect.maskImage?.capInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         effect.maskImage?.resizingMode = .stretch
         panel.contentView = effect
+        content.frame = effect.bounds
+        content.autoresizingMask = [.width, .height]
+        effect.addSubview(content)
 
-        header.font = .systemFont(ofSize: 13, weight: .medium)
+        header.font = .systemFont(ofSize: 13, weight: .semibold)
         header.lineBreakMode = .byTruncatingTail
-        header.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        header.maximumNumberOfLines = 1
+        content.addSubview(header)
+
         undoButton.image = NSImage(systemSymbolName: "arrow.uturn.backward", accessibilityDescription: "Undo")
         undoButton.title = "Undo"
         undoButton.imagePosition = .imageLeading
@@ -810,56 +817,97 @@ final class PanelController {
         undoButton.action = #selector(undo)
         undoButton.isEnabled = false
         undoButton.toolTip = "Put the last moved windows back"
-        let close = button("xmark", "", #selector(closePanel))
-        let top = NSStackView(views: [header, NSView(), undoButton, close])
-        top.orientation = .horizontal
-        top.spacing = 8
+        content.addSubview(undoButton)
 
-        let tiles = presets.map { p -> NSView in
+        closeButton = button("xmark.circle.fill", "", #selector(closePanel))
+        closeButton.contentTintColor = .secondaryLabelColor
+        closeButton.symbolConfiguration = .init(pointSize: 17, weight: .medium)
+        content.addSubview(closeButton)
+
+        sectionLabel(layoutsLabel)
+        layoutsTip.font = .systemFont(ofSize: 11)
+        layoutsTip.textColor = .secondaryLabelColor
+        layoutsTip.alignment = .right
+        content.addSubview(layoutsTip)
+        for p in presets {
             let t = PresetTileView(p)
             t.onSnap = { [weak self] z in self?.onSnap(z) }
             t.onHover = { [weak self] z in self?.showReadout(z) }
-            return captioned(t, p.name)
+            let c = label(p.name)
+            content.addSubview(t)
+            content.addSubview(c)
+            tiles.append((t, c))
         }
 
-        let grid = GridView()
+        sectionLabel(customLabel)
         grid.onSnap = { [weak self] z in self?.onSnap(z) }
         grid.onHover = { [weak self] z in self?.showReadout(z) }
+        content.addSubview(grid)
 
         readout.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         readout.textColor = .secondaryLabelColor
         readout.lineBreakMode = .byTruncatingTail
+        readout.maximumNumberOfLines = 1
+        content.addSubview(readout)
 
-        workspaceRows.orientation = .vertical
-        workspaceRows.spacing = 8
-        workspaceRows.alignment = .leading
-
-        let wsLabel = label("Workspaces", size: 11, color: .secondaryLabelColor)
-        wsLabel.font = .systemFont(ofSize: 11, weight: .semibold)
-
-        let stack = NSStackView(views: [top, row(tiles), aspect(grid), readout, wsLabel, workspaceRows])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.setCustomSpacing(4, after: grid)
-        stack.setCustomSpacing(6, after: wsLabel)
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 14, right: 12)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        effect.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: effect.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-            stack.widthAnchor.constraint(equalToConstant: Self.width),
-        ])
-        for v in stack.arrangedSubviews where v !== wsLabel {
-            v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
-        }
+        sectionLabel(wsLabel)
         panel.onEscape = { [weak self] in self?.onClose() }
     }
 
-    func setHeader(_ text: String) { header.stringValue = text }
+    /// Places every control and returns the panel height. y grows downward (content is flipped).
+    @discardableResult
+    private func layout() -> CGFloat {
+        let pad = Self.pad, inner = Self.inner, x0 = pad
+        var y: CGFloat = 14
+
+        // Header row: "Moving: …" · Undo · close
+        closeButton.frame = NSRect(x: Self.width - pad - 20, y: y + 1, width: 20, height: 20)
+        undoButton.sizeToFit()
+        let uw = max(undoButton.frame.width, 56)
+        undoButton.frame = NSRect(x: closeButton.frame.minX - 8 - uw, y: y + 1, width: uw, height: 20)
+        header.frame = NSRect(x: x0, y: y + 2, width: undoButton.frame.minX - 12 - x0, height: 18)
+        y += 22 + 14
+
+        // Layouts: 2 × 2 tiles, each a 32:9 miniature with its name underneath
+        layoutsLabel.frame = NSRect(x: x0, y: y, width: inner, height: 16)
+        layoutsTip.frame = NSRect(x: x0 + 80, y: y + 1, width: inner - 80, height: 15)
+        y += 16 + 6
+        let tw = (inner - Self.gap) / 2, th = (tw * 9 / 32).rounded()
+        for (i, (t, c)) in tiles.enumerated() {
+            let col = CGFloat(i % 2), rowY = y + CGFloat(i / 2) * (th + 3 + Self.captionH + 10)
+            t.frame = NSRect(x: x0 + col * (tw + Self.gap), y: rowY, width: tw, height: th)
+            c.frame = NSRect(x: t.frame.minX, y: rowY + th + 3, width: tw, height: Self.captionH)
+        }
+        let rows = CGFloat((tiles.count + 1) / 2)
+        y += rows * (th + 3 + Self.captionH) + (rows - 1) * 10 + 14
+
+        // Custom: drag grid plus readout
+        customLabel.frame = NSRect(x: x0, y: y, width: inner, height: 16)
+        y += 16 + 6
+        let gh = (inner * 9 / 32).rounded()
+        grid.frame = NSRect(x: x0, y: y, width: inner, height: gh)
+        y += gh + 6
+        readout.frame = NSRect(x: x0, y: y, width: inner, height: 16)
+        y += 16 + 14
+
+        // Workspaces: 4 per row
+        wsLabel.frame = NSRect(x: x0, y: y, width: inner, height: 16)
+        y += 16 + 6
+        let ww = (inner - 3 * 10) / 4, wh = (ww * 9 / 32).rounded()
+        for (i, (t, c)) in workspaceItems.enumerated() {
+            let col = CGFloat(i % 4), rowY = y + CGFloat(i / 4) * (wh + 3 + Self.captionH + 10)
+            t.frame = NSRect(x: x0 + col * (ww + 10), y: rowY, width: ww, height: wh)
+            c.frame = NSRect(x: t.frame.minX, y: rowY + wh + 3, width: ww, height: Self.captionH)
+        }
+        let wrows = CGFloat(max(1, (workspaceItems.count + 3) / 4))
+        y += wrows * (wh + 3 + Self.captionH) + (wrows - 1) * 10 + pad
+        return y.rounded(.up)
+    }
+
+    func setHeader(_ text: String) {
+        header.stringValue = text
+        header.toolTip = text
+    }
     func setUndoEnabled(_ on: Bool) { undoButton.isEnabled = on }
 
     func showReadout(_ z: CGRect?) {
@@ -867,30 +915,25 @@ final class PanelController {
     }
 
     func setWorkspaces(_ list: [Workspace]) {
-        workspaceRows.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        var items: [NSView] = list.map { ws in
+        for (t, c) in workspaceItems { t.removeFromSuperview(); c.removeFromSuperview() }
+        workspaceItems = list.map { ws in
             let t = WorkspaceThumbView(ws)
             t.onClick = { [weak self] in self?.onRestore(ws) }
-            return captioned(t, ws.name)
+            return (t, label(ws.name))
         }
         let save = WorkspaceThumbView(nil)
         save.onClick = { [weak self] in self?.onSave() }
-        items.append(captioned(save, "Save current"))
-        while items.count % 4 != 0 { items.append(NSView()) }
-        for i in stride(from: 0, to: items.count, by: 4) {
-            let r = row(Array(items[i..<i + 4]))
-            workspaceRows.addArrangedSubview(r)
-            r.widthAnchor.constraint(equalTo: workspaceRows.widthAnchor).isActive = true
-        }
+        workspaceItems.append((save, label("Save current")))
+        for (t, c) in workspaceItems { content.addSubview(t); content.addSubview(c) }
         resizeKeepingTop()
     }
 
+    /// Lays out, sizes the panel, and keeps its top edge where it was, but never above the screen's usable area.
     func resizeKeepingTop() {
-        guard let content = panel.contentView else { return }
-        content.layoutSubtreeIfNeeded()
-        let size = content.fittingSize
-        let top = panel.frame.maxY
-        panel.setFrame(NSRect(x: panel.frame.minX, y: top - size.height, width: size.width, height: size.height), display: true)
+        let h = layout()
+        var top = panel.frame.maxY
+        if let vf = (panel.screen ?? NSScreen.main)?.visibleFrame, panel.isVisible { top = min(top, vf.maxY - 6) }
+        panel.setFrame(NSRect(x: panel.frame.minX, y: top - h, width: Self.width, height: h), display: true)
     }
 
     @objc private func undo() { onUndo() }
@@ -1420,6 +1463,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct FormationMain {
     @MainActor static func main() {
         let app = NSApplication.shared
+        // Layout check without touching the menu bar: FORMATION_SNAPSHOT=/path.png renders the panel and exits.
+        if let out = ProcessInfo.processInfo.environment["FORMATION_SNAPSHOT"] {
+            app.setActivationPolicy(.prohibited)
+            let pc = PanelController()
+            pc.setHeader("Moving: Finder — Applications")
+            if ProcessInfo.processInfo.environment["FORMATION_SNAPSHOT_DARK"] != nil {
+                pc.panel.appearance = NSAppearance(named: .darkAqua)
+            }
+            func w(_ id: String, _ f: CGRect) -> SavedWindow {
+                SavedWindow(bundleID: id, appName: id, title: "", screenName: "", frame: f)
+            }
+            pc.setWorkspaces((1...5).map { i in
+                Workspace(name: "Sample \(i)", saved: Date(), windows: [
+                    w("com.apple.finder", CGRect(x: 0, y: 0, width: 0.25, height: 1)),
+                    w("com.apple.Safari", CGRect(x: 0.25, y: 0, width: 0.5, height: 1)),
+                    w("com.apple.mail", CGRect(x: 0.75, y: 0, width: 0.25, height: 1)),
+                ])
+            })
+            pc.panel.setFrameOrigin(NSPoint(x: 100, y: 100))
+            pc.panel.orderFrontRegardless()
+            if let v = pc.panel.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+                v.cacheDisplay(in: v.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+            }
+            print("panel", pc.panel.frame)
+            return
+        }
         let delegate = AppDelegate()
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
