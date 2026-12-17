@@ -499,7 +499,14 @@ class MiniView: NSView {
     override func mouseExited(with event: NSEvent) { hover = nil; hoverChanged() }
     func hoverChanged() { needsDisplay = true }
 
-    var screenRect: CGRect { bounds.insetBy(dx: 0.5, dy: 0.5) }
+    /// The miniature's drawing area. Never empty or infinite: before layout a view can have a
+    /// zero-size frame, and insetting that gives a null rect whose infinite coordinates crash drawing.
+    var screenRect: CGRect {
+        let r = bounds.insetBy(dx: 0.5, dy: 0.5)
+        return (r.isNull || r.width < 1 || r.height < 1) ? CGRect(x: 0, y: 0, width: 1, height: 1) : r
+    }
+    /// True once the view has a real size worth drawing.
+    var hasDrawableSize: Bool { bounds.width >= 8 && bounds.height >= 8 }
 
     /// Fraction of the miniature screen under a point.
     func unit(_ p: NSPoint) -> CGPoint {
@@ -555,6 +562,7 @@ final class PresetTileView: MiniView {
     override func hoverChanged() { super.hoverChanged(); onHover(hover.flatMap(zone(at:))) }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard hasDrawableSize else { return }
         drawScreen()
         preset.sections.forEach { fill($0, sectionFill) }
         if let h = hover, let z = zone(at: h) { fill(z, accentFill) }
@@ -593,6 +601,7 @@ final class GridView: MiniView {
     override func hoverChanged() { super.hoverChanged(); if start == nil { onHover(selection) } }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard hasDrawableSize else { return }
         drawScreen()
         let cw = screenRect.width / CGFloat(gridColumns), rh = screenRect.height / CGFloat(gridRows)
         let lines = NSBezierPath()
@@ -661,6 +670,7 @@ final class WorkspaceThumbView: MiniView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard hasDrawableSize else { return }
         guard let ws = workspace else {
             let p = NSBezierPath(roundedRect: screenRect, xRadius: 4, yRadius: 4)
             p.setLineDash([3, 3], count: 2, phase: 0)
